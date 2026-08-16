@@ -1,0 +1,163 @@
+const express = require('express');
+const { createClient } = require('@libsql/client');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const multer = require('multer');
+const cloudinary = require('cloudinary').v2;
+const { CloudinaryStorage } = require('multer-storage-cloudinary');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || 'vybe_secret_key';
+
+app.use(express.json());
+app.use(cors());
+
+// Banco SQLite Turso
+const db = createClient({
+  url: process.env.TURSO_DATABASE_URL,
+  authToken: process.env.TURSO_AUTH_TOKEN,
+});
+
+async function initDb() {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      user_name TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      tags TEXT,
+      video_url TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users (id)
+    )
+  `);
+}
+initDb().catch(console.error);
+
+// Mídia Cloudinary
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
+
+const storage = new CloudinaryStorage({
+  cloudinary: cloudinary,
+  params: {
+    folder: 'vybe_videos',
+    resource_type: 'video',
+    allowed_formats: ['mp4', 'mov', 'webm', 'avi', 'm4v'],
+  },
+});
+
+const upload = multer({ storage: storage });
+
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Acesso negado.' });
+
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ error: 'Token inválido.' });
+    req.user = user;
+    next();
+  });
+}
+
+// Rotas da API
+app.post('/api/auth/register', async (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || !password) return res.status(400).json({ error: 'Preencha todos os campos.' });
+
+  try {
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const result = await db.execute({
+      sql: `INSERT INTO users (name, email, password) VALUES (?, ?, ?)`,
+      args: [name, email, hashedPassword]
+    });
+    const userId = Number(result.lastInsertRowid);
+    const token = jwt.sign({ id: userId, email }, JWT_SECRET, { expiresIn: '7d' });
+    res.status(201).json({ token, user: { id: userId, name, email } });
+  } catch (err) {
+    res.status(400).json({ error: 'E-mail já cadastrado ou erro no registro.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'Preencha todos os campos.' });
+
+  try {
+    const result = await db.execute({
+      sql: `SELECT * FROM users WHERE email = ?`,
+      args: [email]
+    });
+    const user = result.rows[0];
+    if (!user) return res.status(400).json({ error: 'Dados incorretos.' });
+
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) return res.status(400).json({ error: 'Dados incorretos.' });
+
+    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, user: { id: user.id, name: user.name, email: user.email } });
+  } catch (err) {
+    res.status(500).json({ error: 'Erro interno no servidor.' });
+  }
+});
+
+app.post('/api/posts', authenticateToken, upload.single('video'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Envie um arquivo de vídeo.' });
+
+  const { title, description, tags } = req.body;
+  const videoUrl = req.file.path;
+
+  try {
+    const userRes = await db.execute({
+      sql: `SELECT name FROM users WHERE id = ?`,
+      args: [req.user.id]
+    });
+    const userName = userRes.rows[0]?.name || 'Usuário VYBE';
+
+    const insertRes = await db.execute({
+      sql: `INSERT INTO posts (user_id, user_name, title, description, tags, video_url) VALUES (?, ?, ?, ?, ?, ?)`,
+      args: [req.user.id, userName, title || 'Novo Vídeo', description || '', tags || '#vybe', videoUrl]
+    });
+
+    res.status(201).json({
+      post: {
+        id: Number(insertRes.lastInsertRowid),
+        user_name: userName,
+        title: title || 'Novo Vídeo',
+        description: description || '',
+        tags: tags || '#vybe',
+        video_url: videoUrl
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Erro ao salvar post.' });
+  }
+});
+
+app.get('/api/posts', async (req, res) => {
+  try {
+    const result = await db.execute(`SELECT * FROM posts ORDER BY created_at DESC`);
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: 'Erro ao carregar o feed.' });
+  }
+});
+
+app.listen(PORT, () => console.log(`🚀 Servidor rodando na porta ${PORT}`));
